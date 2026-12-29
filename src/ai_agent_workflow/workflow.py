@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
+from ai_agent_workflow.prompts import (VALIDATOR_SYSTEM, ACCOUNT_LOOKUP_SYSTEM, FINALIZER_SYSTEM, MFA_VERIFIER_SYSTEM, PASSWORD_UPDATE_SYSTEM)
 
 try:
     from langgraph.graph import END, START, StateGraph
@@ -15,7 +16,13 @@ except ModuleNotFoundError:
 
 from ai_agent_workflow.config import Settings, load_settings
 from ai_agent_workflow.gateway import Gateway, LiteLLMGateway, Message, MockLLMGateway
-from ai_agent_workflow.prompts import FINALIZER_SYSTEM
+from ai_agent_workflow.prompts import (
+    ACCOUNT_LOOKUP_SYSTEM,
+    FINALIZER_SYSTEM,
+    MFA_VERIFIER_SYSTEM,
+    PASSWORD_UPDATE_SYSTEM,
+    VALIDATOR_SYSTEM,
+)
 from ai_agent_workflow.state import AgentState
 
 GatewayFactory = Callable[[], Gateway]
@@ -150,6 +157,98 @@ def build_workflow(
     """Build and compile the reset password LangGraph workflow."""
 
     gateway_factory = gateway_factory or build_gateway
+
+    def validate_request(state: AgentState) -> AgentState:
+        result = gateway_factory().complete_json(_messages(VALIDATOR_SYSTEM, state.get("task", "")))
+
+        valid = result.get("valid", False)
+        reason = result.get("reason", "")
+        status = "passed" if valid else "failed"
+
+        return {
+            "request_valid": valid,
+            "email": result.get("email", "").strip().lower(),
+            "public_message": GENERIC_PUBLIC_MESSAGE if valid else "Enter a valid email address.",
+            "error": reason if not valid else "",
+            "step_log": _append_step(state, f"1. Validate request: {status} ({reason or 'none'})"),
+            "audit_log": _audit(state, "validate_request", status, reason or "none")
+        }
+
+    def route_after_validation(state: AgentState) -> str:
+        return "lookup_account" if state.get("request_valid") else "finalize"
+
+    def lookup_account(state: AgentState) -> AgentState:
+        result = gateway_factory().complete_json(
+            _messages(ACCOUNT_LOOKUP_SYSTEM, f"email={state['email']}")
+        )
+        found = result.get("found", False)
+        reason = result.get("reason", "")
+        status = "found" if found else "not_found"
+
+        return {
+            "account_found": found,
+            "public_message": GENERIC_PUBLIC_MESSAGE,
+            "account_id": result.get("account_id", ""),
+            "error": reason if not found else "",
+            "step_log": _append_step(state, f"2. Lookup account: {status} ({reason or 'none'})"),
+            "audit_log": _audit(state, "lookup_account", status, reason or "none")
+        }
+    def route_after_account_lookup(state: AgentState) -> str:
+        return "collect_human_verification" if state.get("account_found") else "finalize"
+
+    def collect_human_verification(state: AgentState) -> AgentState:
+        code = state.get("mfa_code", "").strip()
+        password = state.get("new_password", "")
+        complete = bool(code and password.strip())
+        complete = complete and len(password) >= 8 and any(c.isdigit() for c in password)
+        status = "received" if complete else "waiting"
+        reason = "Verification inputs received." if complete else HUMAN_VERIFICATION_PROMPT
+        return {
+            "needs_human_input": not complete,
+            "human_prompt": "" if complete else HUMAN_VERIFICATION_PROMPT,
+            "error": "" if complete else HUMAN_VERIFICATION_PROMPT,
+            "public_message": (
+                GENERIC_PUBLIC_MESSAGE if complete
+                else "Additional verification is required to continue."
+            ),
+            "step_log": _append_step(state, f"3. Collect human verification: {status}"),
+            "audit_log": _audit(state, "collect_human_verification", status, reason),
+        }
+
+    def route_after_human_verification(state: AgentState) -> str:
+        return END if state.get("needs_human_input") else "verify_mfa_challenge"
+
+    def verify_mfa_challenge(state: AgentState) -> AgentState:
+        payload = (
+            f"email={state['email']}\naccount_id={state['account_id']}\n"
+            f"mfa_code={state.get('mfa_code', '').strip()}"
+        )
+        result = gateway_factory().complete_json(_messages(MFA_VERIFIER_SYSTEM, payload))
+        verified = result.get("verified") is True
+        reason = result.get("reason", "")
+        status = "verified" if verified else "failed"
+        return {
+            "mfa_verified": verified,
+            "error": "" if verified else reason,
+            "step_log": _append_step(state, f"4. Verify MFA challenge: {status} ({reason})"),
+            "audit_log": _audit(state, "verify_mfa_challenge", status, reason),
+        }
+
+    def route_after_mfa_verification(state: AgentState) -> str:
+        return "update_password" if state.get("mfa_verified") else "finalize"
+
+    def update_password(state: AgentState) -> AgentState:
+        payload = f"email={state['email']}\nmfa_verified={state.get('mfa_verified', False)}"
+        result = gateway_factory().complete_json(_messages(PASSWORD_UPDATE_SYSTEM, payload))
+        updated = result.get("updated") is True
+        reason = result.get("reason", "")
+        status = "updated" if updated else "failed"
+        return {
+            "password_reset": updated,
+            "error": "" if updated else reason,
+            "step_log": _append_step(state, f"5. Update password: {status} ({reason})"),
+            "audit_log": _audit(state, "update_password", status, reason),
+        }
 
     def finalize(state: AgentState) -> AgentState:
         """Step 6: summarize the terminal state and append the final audit event."""
